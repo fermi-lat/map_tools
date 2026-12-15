@@ -185,8 +185,8 @@ fill / fill_zenith(row)                       fill_block(rows, use_phi, weighted
 - **Determinism:** each pixel's `CosineBinner` is touched by one thread,
   and receives the same additions in the same order as the serial loop.
   The cubes are **bit-identical for any thread count, block size and
-  schedule** (checked against gold-standard cubes for 32 configurations,
-  see Likelihood's `doc/proposals/ltcube-pixel-threading.md`). Only
+  schedule** (Likelihood's `ltcube_bench/gold_check.py` checks this
+  against gold-standard cubes). Only
   `total()` and `lost()`, which are sums over pixels, can differ in the
   last bits.
 - **Thread count:** per object, `setNumThreads(n)`; every constructor
@@ -194,18 +194,15 @@ fill / fill_zenith(row)                       fill_block(rows, use_phi, weighted
   otherwise every core). Nothing calls `omp_set_num_threads`, so other
   OpenMP code in the process is not affected. In a build without OpenMP
   `numThreads()` is always 1.
-- **One thread runs no OpenMP region.** Running the region on one thread
-  made serial fills 7–10% slower, so `numThreads() <= 1` takes the
-  original serial loop.
+- **One thread runs no OpenMP region.** `numThreads() <= 1` takes the
+  serial loop, because running the region on one thread is measurably
+  slower.
 - **Loop schedule:** compiled in. `fill_block` uses
-  `schedule(dynamic, 64)` (`k_block_chunk`): on the four CPU designs
-  where both were measured it was up to 10% faster than `static` and
-  never slower on average, on hybrid CPUs and on CPUs with one core type
-  alike (Likelihood's `src/test/ltcube_bench/results/README.md`). The
-  per-row loop in `parallel_fill` keeps `schedule(static)`, the schedule
-  it was measured with. There is no runtime switch: the
-  `MAP_TOOLS_EXPOSURE_SCHEDULE` variable used for those measurements
-  was removed, and with it its own cost of up to about 6%.
+  `schedule(dynamic, 64)` (`k_block_chunk`), because threads finish
+  unevenly, on hybrid CPUs and on CPUs with one core type alike
+  (measurements in Likelihood's `src/test/ltcube_bench/results/README.md`).
+  The per-row loop in `parallel_fill` uses `schedule(static)`. Neither
+  can be changed at run time.
 - **Exceptions** thrown while filling (for example the `healpix`
   φ-index overflow, healpix-19) are caught inside the region and the
   first one is rethrown on the calling thread, so callers see the same
@@ -213,9 +210,7 @@ fill / fill_zenith(row)                       fill_block(rows, use_phi, weighted
 - **Why `fill_block` is faster even on one thread:** the row geometry
   (astro/CLHEP rotations) is built once per row for both cubes instead
   of once per cube, and a pixel's bins stay in cache while the whole
-  block is applied to it. On an 8-core laptop, `gtltcube` was 1.4–3.2×
-  faster on one thread and 6.4–13.7× faster on 8 threads than the
-  serial code before this change.
+  block is applied to it.
 
 ### Reading a livetime cube
 

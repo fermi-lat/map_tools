@@ -186,15 +186,11 @@ private:
 namespace {
     /** @brief Chunk size of fill_block's schedule(dynamic) pixel loop.
 
-        Measured on four CPU designs (Intel hybrid and not, Apple
-        silicon; ltcube threading step 10, Likelihood's
-        src/test/ltcube_bench/results/README.md): dynamic,64 was up to
-        10% faster than static and never slower on average, both on
-        hybrid CPUs (where a static split gives E-core threads as many
-        pixels as P-core threads) and on CPUs with one core type, where
-        threads still finish unevenly (most at 6 threads on a 6-core
-        i7-10750H: 10%).
-        guided was no better outside the noise. The schedule can't
+        Threads finish unevenly, on hybrid CPUs (a static split gives
+        E-core threads as many pixels as P-core threads) and on CPUs with
+        one core type, so dynamic,64 beats static; guided is no better.
+        Measurements are in Likelihood's
+        src/test/ltcube_bench/results/README.md. The schedule can't
         change the cubes: each pixel is still binned by one thread,
         rows in order.
     */
