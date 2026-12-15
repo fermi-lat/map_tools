@@ -417,11 +417,10 @@ names and in Likelihood's `ExposureCube`.
 - **Bit-identical across thread counts, not across platforms.** An
   interval that lands on a cos θ or φ bin boundary can be binned into
   the neighbouring bin depending on the math library and compiler. With
-  glibc 2.31 a few bins of `phibins=10` cubes differ from glibc 2.39
-  (the unthreaded 2.5.3 release gives the same difference, so this is
-  not threading; confirmed at runtime). On Apple silicon (arm64, clang)
-  several hundred bins differ; the cause there is inferred, not
-  confirmed. Details in Likelihood's
+  glibc 2.31 a few bins of `phibins=10` cubes differ from glibc 2.39,
+  and on Apple silicon (arm64, clang) several hundred do. On both, the
+  unthreaded 2.5.3 release gives the same cubes as this code, so this is
+  not threading (confirmed at runtime). Details in Likelihood's
   `src/test/ltcube_bench/results/README.md`; known issue map_tools-20.
 
 **Filling from FT2 (`Exposure::load`, used only by `exposure_cube`)**
