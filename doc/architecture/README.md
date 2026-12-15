@@ -197,12 +197,15 @@ fill / fill_zenith(row)                       fill_block(rows, use_phi, weighted
 - **One thread runs no OpenMP region.** Running the region on one thread
   made serial fills 7–10% slower, so `numThreads() <= 1` takes the
   original serial loop.
-- **Loop schedule:** both loops use `schedule(runtime)`, set around each
-  region from `MAP_TOOLS_EXPOSURE_SCHEDULE` (see
-  [Environment variables](#environment-variables)) and restored after
-  it. The runtime selection costs up to about 6% against a compiled-in
-  `schedule(static)`; it exists to compare schedules across machines,
-  and the plan is to compile the chosen one in.
+- **Loop schedule:** compiled in. `fill_block` uses
+  `schedule(dynamic, 64)` (`k_block_chunk`): on the four CPU designs
+  where both were measured it was up to 10% faster than `static` and
+  never slower on average, on hybrid CPUs and on CPUs with one core type
+  alike (Likelihood's `src/test/ltcube_bench/results/README.md`). The
+  per-row loop in `parallel_fill` keeps `schedule(static)`, the schedule
+  it was measured with. There is no runtime switch: the
+  `MAP_TOOLS_EXPOSURE_SCHEDULE` variable used for those measurements
+  was removed, and with it its own cost of up to about 6%.
 - **Exceptions** thrown while filling (for example the `healpix`
   φ-index overflow, healpix-19) are caught inside the region and the
   first one is rethrown on the calling thread, so callers see the same
@@ -308,11 +311,10 @@ npix × nbins × 4 bytes per call.
 
 | Variable | Read by | Effect |
 |----------|---------|--------|
-| `MAP_TOOLS_EXPOSURE_SCHEDULE` | `loop_schedule` in `src/Exposure.cxx`, once per process | OpenMP schedule of the threaded pixel loops: `static` (default, also when unset or not understood), `dynamic,N` or `guided,N` (`N` optional). Cannot change the cubes. Meant for benchmarking; see [Threading](#threading). |
 | `OMP_NUM_THREADS` | libgomp | Thread count only for an `Exposure` whose `setNumThreads` is 0 or less. The default of 1 ignores it. |
 
-Plain `OMP_SCHEDULE` is not used: when it is unset libgomp defaults to
-`dynamic,1`, which would make the default depend on the environment.
+`OMP_SCHEDULE` has no effect: the threaded loops' schedules are
+compiled in (see [Threading](#threading)).
 `facilities::Util::expandEnvVar` expands `$(VAR)` in `gtdispcube` file
 names and in Likelihood's `ExposureCube`.
 `PFILES` (see "Runtime environment" in ScienceTools'
@@ -417,8 +419,6 @@ names and in Likelihood's `ExposureCube`.
   per pixel. 2048 rows (360 KB) fits the L2 cache of current laptops;
   8192 rows was measurably slower on a 1.25 MB L2. The block size
   belongs to the caller (`LikeExposure::setBlockSize`).
-- `MAP_TOOLS_EXPOSURE_SCHEDULE` is read once, on the first threaded
-  fill; changing it later in the same process has no effect.
 
 **Filling from FT2 (`Exposure::load`, used only by `exposure_cube`)**
 - **Possible crash (from reading the code):**

@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <exception>
 #include <stdexcept>
-#include <cstdlib>
 #include <string>
 
 #ifdef _OPENMP
@@ -185,56 +184,21 @@ private:
 
 
 namespace {
-#ifdef _OPENMP
-    /** @brief The schedule of the threaded pixel loops, for benchmarking.
+    /** @brief Chunk size of fill_block's schedule(dynamic) pixel loop.
 
-        MAP_TOOLS_EXPOSURE_SCHEDULE selects it: "static" (the default,
-        also when the variable is unset or not understood), "dynamic,N"
-        or "guided,N" (N optional). Read once. The schedule can't change
-        the cubes: each pixel is still binned by one thread, rows in
-        order. See doc/proposals/ltcube-pixel-threading.md (hybrid CPUs).
+        Measured on four CPU designs (Intel hybrid and not, Apple
+        silicon; ltcube threading step 10, Likelihood's
+        src/test/ltcube_bench/results/README.md): dynamic,64 was up to
+        10% faster than static and never slower on average, both on
+        hybrid CPUs (where a static split gives E-core threads as many
+        pixels as P-core threads) and on CPUs with one core type, where
+        threads still finish unevenly (most at 6 threads on a 6-core
+        i7-10750H: 10%).
+        guided was no better outside the noise. The schedule can't
+        change the cubes: each pixel is still binned by one thread,
+        rows in order.
     */
-    void loop_schedule(omp_sched_t & kind, int & chunk) {
-        static omp_sched_t s_kind(omp_sched_static);
-        static int s_chunk(0);
-        static bool s_read(false);
-#pragma omp critical(exposure_schedule)
-        if (!s_read) {
-            const char * env(std::getenv("MAP_TOOLS_EXPOSURE_SCHEDULE"));
-            if (env) {
-                std::string v(env);
-                std::string::size_type comma(v.find(','));
-                std::string name(v.substr(0, comma));
-                if (name == "dynamic") s_kind = omp_sched_dynamic;
-                else if (name == "guided") s_kind = omp_sched_guided;
-                if (comma != std::string::npos) {
-                    s_chunk = std::atoi(v.c_str() + comma + 1);
-                }
-            }
-            s_read = true;
-        }
-        kind = s_kind;
-        chunk = s_chunk;
-    }
-
-    /// Sets the calling thread's runtime schedule (used by the
-    /// schedule(runtime) loops below) and restores it on destruction, so
-    /// other OpenMP code in the process isn't affected.
-    class ScheduleGuard {
-    public:
-        ScheduleGuard() {
-            omp_get_schedule(&m_kind, &m_chunk);
-            omp_sched_t kind;
-            int chunk;
-            loop_schedule(kind, chunk);
-            omp_set_schedule(kind, chunk);
-        }
-        ~ScheduleGuard() { omp_set_schedule(m_kind, m_chunk); }
-    private:
-        omp_sched_t m_kind;
-        int m_chunk;
-    };
-#endif
+    const int k_block_chunk = 64;
 
     /** @brief Apply one row's Filler to every pixel, splitting the pixels
         across OpenMP threads.
@@ -265,14 +229,13 @@ namespace {
         const long npix(static_cast<long>(cache.size()));
         double my_total(0), my_lost(0);
         std::exception_ptr error;
-#ifdef _OPENMP
-        ScheduleGuard schedule;
-#endif
+        // One region per row: static, the schedule this path was
+        // measured and checked with. fill_block is the fast path.
 #pragma omp parallel num_threads(nthreads) \
                      reduction(+:my_total, my_lost)
         {
             F filler(proto);
-#pragma omp for schedule(runtime)
+#pragma omp for schedule(static)
             for (long i = 0; i < npix; ++i) {
                 try {
                     filler(cache[i]);
@@ -405,14 +368,11 @@ void Exposure::fill_block(const std::vector<Interval>& rows, bool use_phi,
     } else {
         double total(0), lost(0), wtotal(0), wlost(0);
         std::exception_ptr error;
-#ifdef _OPENMP
-        ScheduleGuard schedule;
-#endif
 #pragma omp parallel num_threads(nthreads) \
                      reduction(+:total, lost, wtotal, wlost)
         {
             BlockSums my;
-#pragma omp for schedule(runtime)
+#pragma omp for schedule(dynamic, k_block_chunk)
             for (long i = 0; i < npix; ++i) {
                 try {
                     fill_block_pixel(fillers, wdeltat, m_dir_cache[i],
