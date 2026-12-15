@@ -110,6 +110,16 @@ public:
 
     double lost()const{return m_lost;}
 
+    /// Threads used by fill() and fill_zenith(). The default is 1
+    /// (serial), whatever OMP_NUM_THREADS says. 0 means the OpenMP
+    /// default (OMP_NUM_THREADS, otherwise every core). The count
+    /// belongs to this object; nothing calls omp_set_num_threads.
+    void setNumThreads(int n){ m_nthreads = n; }
+
+    /// The thread count fill() will use: 0 (or less) becomes
+    /// omp_get_max_threads(), and 1 in a build without OpenMP.
+    int numThreads()const;
+
     /** @brief  allow horizon cut, possible if FOV includes horizon
         @param dirz direction of z-axis of instrument
         @param dirx direction of x-axis of instrument
@@ -119,6 +129,30 @@ public:
     */
     virtual void fill_zenith(const astro::SkyDir& dirz,const astro::SkyDir& dirx, 
         const astro::SkyDir& dirzenith, double deltat);
+
+    /// One accepted FT2 interval, ready to be binned by fill_block().
+    struct Interval {
+        astro::SkyDir dirz, dirx, zenith;
+        double deltat;          ///< added to *this
+        double weighted_deltat; ///< added to the weighted cube, if any
+    };
+
+    /** @brief Bin a block of intervals into this cube and, if weighted is
+        not null, into a second cube, in one pass over the pixels.
+
+        The result is bit-identical to calling, for each row in order,
+        fill_zenith(dirz, dirx, zenith, deltat) (use_phi true) or
+        fill(dirz, zenith, deltat) (use_phi false) on this cube, and the
+        same with weighted_deltat on weighted. The pixels are split across
+        numThreads() threads; each thread applies every row of the block
+        to its pixels, so a pixel's bins stay in cache for the whole
+        block.
+
+        @param weighted must have the same pixel size, cos-theta binning
+        and zenith cuts as this cube (std::invalid_argument otherwise).
+    */
+    void fill_block(const std::vector<Interval>& rows, bool use_phi,
+                    Exposure* weighted = 0);
 
 private:
     bool processEntry(const tip::ConstTableRecord & row, const GTIvector& gti);
@@ -153,6 +187,7 @@ private:
    double m_zmaxcut;
     double m_lost; ///< keep track of lost
     bool   m_weighted; ///< true if accumulating weighted livetime
+    int    m_nthreads; ///< see setNumThreads; 1 in every constructor
 };
 
 

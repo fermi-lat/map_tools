@@ -11,6 +11,13 @@
 
 #include <memory>
 #include <algorithm>
+#include <exception>
+#include <stdexcept>
+#include <string>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 using namespace map_tools;
 using healpix::HealpixArrayIO;
@@ -20,6 +27,7 @@ using healpix::Healpix;
 
 Exposure::Exposure(const std::string& inputfile, const std::string& tablename)
 : SkyExposure(SkyBinner(2))
+, m_nthreads(1)
 {
    setData( HealpixArrayIO::instance().read(inputfile, tablename));
 }
@@ -44,6 +52,7 @@ Exposure::Exposure(double pixelsize, double cosbinsize, double zcut, bool weight
   )
 , m_zcut(zcut), m_zmaxcut(zmaxcut), m_lost(0)
 , m_weighted(weighted)
+, m_nthreads(1)
 {
     unsigned int cosbins = static_cast<unsigned int>(1./cosbinsize);
     if( cosbins != CosineBinner::nbins() ) {
@@ -135,6 +144,35 @@ public:
     }
     double total()const{return m_total;}
     double lost()const{return m_lost;}
+    double deltat()const{return m_deltat;}
+
+    /** @brief The same test and binning as operator(), for fill_block:
+        add m_deltat to b and, if wb isn't null, wdeltat to wb, using one
+        geometry calculation for both. Returns false (nothing added) if
+        the pixel fails the zenith cut. Doesn't touch m_total/m_lost, so
+        one Filler can be shared by several threads.
+    */
+    bool fill_pixel(const Simple3Vector& pixeldir, CosineBinner& b,
+                    CosineBinner* wb, double wdeltat) const
+    {
+        bool ok( m_zcut==-1 && m_zmaxcut==1);
+        if( ! ok) {
+            double z(pixeldir.dot(m_zenith));
+            ok = z > m_zcut && z < m_zmaxcut;
+        }
+        if( ! ok) return false;
+        if( m_use_phi) {
+            CLHEP::Hep3Vector instrument_dir( pixeldir.transform(m_rot) );
+            double costheta(instrument_dir.z()), phi(instrument_dir.phi());
+            b.fill( costheta, phi, m_deltat);
+            if( wb) wb->fill( costheta, phi, wdeltat);
+        }else{
+            double costheta(pixeldir.dot(m_dirz));
+            b.fill( costheta, m_deltat);
+            if( wb) wb->fill( costheta, wdeltat);
+        }
+        return true;
+    }
 private:
     Simple3Vector m_dirz;
     CLHEP::HepRotation m_rot;
@@ -145,32 +183,221 @@ private:
 };
 
 
+namespace {
+    /** @brief Chunk size of fill_block's schedule(dynamic) pixel loop.
+
+        Threads finish unevenly, on hybrid CPUs (a static split gives
+        E-core threads as many pixels as P-core threads) and on CPUs with
+        one core type, so dynamic,64 beats static; guided is no better.
+        Measurements are in Likelihood's
+        src/test/ltcube_bench/results/README.md. The schedule can't
+        change the cubes: each pixel is still binned by one thread,
+        rows in order.
+    */
+    const int k_block_chunk = 64;
+
+    /** @brief Apply one row's Filler to every pixel, splitting the pixels
+        across OpenMP threads.
+
+        Each thread works on its own copy of the Filler (the row's
+        geometry is read-only; the copy holds that thread's total/lost),
+        and each pixel's CosineBinner is touched by exactly one thread, so
+        no locking is needed. Every bin gets the same additions in the
+        same order as the serial loop, so the cube is bit-identical for
+        any thread count. Only total and lost, sums over pixels, can
+        differ in the last bits.
+
+        With nthreads <= 1 this is the original serial loop and the OpenMP
+        region is skipped: running the region on one thread made the
+        serial run 7-10% slower on the cheap (phibins=0) configurations,
+        while this path times the same as a build without OpenMP.
+    */
+    template <class Cache, class F>
+    void parallel_fill(Cache & cache, const F & proto, int nthreads,
+                       double & total, double & lost)
+    {
+        if (nthreads <= 1) {
+            F filler = std::for_each(cache.begin(), cache.end(), proto);
+            total = filler.total();
+            lost = filler.lost();
+            return;
+        }
+        const long npix(static_cast<long>(cache.size()));
+        double my_total(0), my_lost(0);
+        std::exception_ptr error;
+        // One region per row: static, the schedule this path was
+        // measured and checked with. fill_block is the fast path.
+#pragma omp parallel num_threads(nthreads) \
+                     reduction(+:my_total, my_lost)
+        {
+            F filler(proto);
+#pragma omp for schedule(static)
+            for (long i = 0; i < npix; ++i) {
+                try {
+                    filler(cache[i]);
+                } catch (...) {
+                    // An exception must not leave the parallel region
+                    // (that calls std::terminate). Keep the first one and
+                    // rethrow it on the calling thread.
+#pragma omp critical(exposure_fill_error)
+                    if (!error) error = std::current_exception();
+                }
+            }
+            my_total += filler.total();
+            my_lost += filler.lost();
+        }
+        if (error) std::rethrow_exception(error);
+        total = my_total;
+        lost = my_lost;
+    }
+}
+
+int Exposure::numThreads()const
+{
+#ifdef _OPENMP
+    if (m_nthreads <= 0) return omp_get_max_threads();
+    return m_nthreads;
+#else
+    return 1;
+#endif
+}
+
 void Exposure::fill(const astro::SkyDir& dirz, double deltat)
 {
-    Filler sum = for_each(m_dir_cache.begin(), m_dir_cache.end(), Filler(deltat, dirz));
+    // As before, the total is deltat whatever the Filler adds up.
+    double total, lost;
+    parallel_fill(m_dir_cache, Filler(deltat, dirz), numThreads(), total, lost);
     addtotal(deltat);
 }
 
 
 void Exposure::fill(const astro::SkyDir& dirz, const astro::SkyDir& zenith, double deltat)
 {
-   Filler sum = for_each(m_dir_cache.begin(), m_dir_cache.end(), Filler(deltat, dirz, zenith, m_zcut, m_zmaxcut));
-    double total(sum.total());
+    double total, lost;
+    parallel_fill(m_dir_cache, Filler(deltat, dirz, zenith, m_zcut, m_zmaxcut),
+                  numThreads(), total, lost);
     addtotal(total);
-    m_lost += sum.lost();
+    m_lost += lost;
 }
 
 void Exposure::fill_zenith(const astro::SkyDir& dirz,const astro::SkyDir& dirx, 
                            const astro::SkyDir& zenith, 
                            double deltat)
 {
-    Filler sum = for_each(m_dir_cache.begin(), m_dir_cache.end(), 
-                          Filler(deltat, dirz, dirx, zenith, m_zcut, m_zmaxcut));
-    double total(sum.total());
+    double total, lost;
+    parallel_fill(m_dir_cache, Filler(deltat, dirz, dirx, zenith, m_zcut, m_zmaxcut),
+                  numThreads(), total, lost);
     addtotal(total);
-    m_lost += sum.lost();
+    m_lost += lost;
 }
 
+
+namespace {
+    /// Running totals for fill_block, per cube.
+    struct BlockSums {
+        double total, lost, wtotal, wlost;
+        BlockSums() : total(0), lost(0), wtotal(0), wlost(0) {}
+    };
+
+    /// Apply every row of a block, in order, to one pixel of both cubes
+    /// (x is the pixel's m_dir_cache entry, wb its weighted bins or 0).
+    /// A template for the same reason as parallel_fill: the types are
+    /// private to Exposure.
+    template <class FillerVec, class Pixel>
+    inline void fill_block_pixel(const FillerVec& fillers,
+                                 const std::vector<double>& wdeltat,
+                                 const Pixel& x, CosineBinner* wb,
+                                 BlockSums& sums)
+    {
+        const size_t nrows(fillers.size());
+        for (size_t k = 0; k < nrows; ++k) {
+            if (fillers[k].fill_pixel(x.second, *x.first, wb, wdeltat[k])) {
+                sums.total += fillers[k].deltat();
+                sums.wtotal += wdeltat[k];
+            } else {
+                sums.lost += fillers[k].deltat();
+                sums.wlost += wdeltat[k];
+            }
+        }
+    }
+}
+
+void Exposure::fill_block(const std::vector<Interval>& rows, bool use_phi,
+                          Exposure* weighted)
+{
+    if (rows.empty()) return;
+    if (weighted && (weighted->m_dir_cache.size() != m_dir_cache.size()
+                     || weighted->m_zcut != m_zcut
+                     || weighted->m_zmaxcut != m_zmaxcut)) {
+        throw std::invalid_argument("Exposure::fill_block: the weighted cube "
+                                    "doesn't match this one's binning and cuts");
+    }
+    // Serial pre-pass: the row geometry (astro/CLHEP work) once per row,
+    // built exactly as fill_zenith() and fill(dirz, zenith, deltat) build
+    // it, so every value binned is the same.
+    std::vector<Filler> fillers;
+    std::vector<double> wdeltat;
+    fillers.reserve(rows.size());
+    wdeltat.reserve(rows.size());
+    for (std::vector<Interval>::const_iterator r = rows.begin();
+         r != rows.end(); ++r) {
+        if (use_phi) {
+            fillers.push_back(Filler(r->deltat, r->dirz, r->dirx, r->zenith,
+                                     m_zcut, m_zmaxcut));
+        } else {
+            fillers.push_back(Filler(r->deltat, r->dirz, r->zenith,
+                                     m_zcut, m_zmaxcut));
+        }
+        wdeltat.push_back(r->weighted_deltat);
+    }
+
+    const long npix(static_cast<long>(m_dir_cache.size()));
+    const int nthreads(numThreads());
+    BlockSums sums;
+    if (nthreads <= 1) {
+        // No OpenMP region on one thread (see parallel_fill).
+        for (long i = 0; i < npix; ++i) {
+            fill_block_pixel(fillers, wdeltat, m_dir_cache[i],
+                             weighted ? weighted->m_dir_cache[i].first : 0,
+                             sums);
+        }
+    } else {
+        double total(0), lost(0), wtotal(0), wlost(0);
+        std::exception_ptr error;
+#pragma omp parallel num_threads(nthreads) \
+                     reduction(+:total, lost, wtotal, wlost)
+        {
+            BlockSums my;
+#pragma omp for schedule(dynamic, k_block_chunk)
+            for (long i = 0; i < npix; ++i) {
+                try {
+                    fill_block_pixel(fillers, wdeltat, m_dir_cache[i],
+                                     weighted ? weighted->m_dir_cache[i].first : 0,
+                                     my);
+                } catch (...) {
+                    // See parallel_fill.
+#pragma omp critical(exposure_fill_error)
+                    if (!error) error = std::current_exception();
+                }
+            }
+            total += my.total;
+            lost += my.lost;
+            wtotal += my.wtotal;
+            wlost += my.wlost;
+        }
+        if (error) std::rethrow_exception(error);
+        sums.total = total;
+        sums.lost = lost;
+        sums.wtotal = wtotal;
+        sums.wlost = wlost;
+    }
+    addtotal(sums.total);
+    m_lost += sums.lost;
+    if (weighted) {
+        weighted->addtotal(sums.wtotal);
+        weighted->m_lost += sums.wlost;
+    }
+}
 
 void Exposure::write(const std::string& outputfile, const std::string& tablename)const
 {
